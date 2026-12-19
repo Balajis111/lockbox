@@ -8,7 +8,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from . import passwords
+from . import passwords, totp
 from .vault import Entry, Vault, VaultError, default_path
 
 CLEAR_AFTER_SECONDS = 20
@@ -101,6 +101,19 @@ def cmd_get(args):
         _copy_then_clear(entry.password)
 
 
+def cmd_code(args):
+    vault = _unlock(args)
+    entry = _find_one(vault, args.title)
+    if args.set:
+        key = getpass.getpass("Two-factor key from the website: ").strip()
+        totp.parse(key)  # reject a bad key before storing it
+        entry = vault.update(entry.id, totp=key)
+    if not entry.totp:
+        raise VaultError(f"{entry.title} has no two-factor key. Add one with: code --set")
+    generator = totp.parse(entry.totp)
+    print(f"{generator.code()}  (valid for {generator.seconds_left()} more seconds)")
+
+
 def cmd_delete(args):
     vault = _unlock(args)
     entry = _find_one(vault, args.title)
@@ -167,6 +180,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub = command("get", cmd_get, "copy a password to the clipboard")
     sub.add_argument("title")
     sub.add_argument("--show", action="store_true", help="print it instead of copying it")
+    sub = command("code", cmd_code, "show the current two-factor code")
+    sub.add_argument("title")
+    sub.add_argument("--set", action="store_true", help="store a two-factor key first")
     sub = command("delete", cmd_delete, "delete an entry")
     sub.add_argument("title")
     sub = command("generate", cmd_generate, "print a random password")

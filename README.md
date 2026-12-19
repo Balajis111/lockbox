@@ -11,6 +11,7 @@ A password manager that keeps everything in one encrypted file on your own compu
 - Vault encrypted with AES-256-GCM, using a key derived from the master password with Argon2id
 - Detection of any change to the vault file
 - Random password generator and strength estimate
+- Two-factor codes (TOTP), like an authenticator app
 - Audit for weak, reused and old passwords
 - Optional breach check that never sends the password or its full hash
 - Automatic lock after 5 minutes without activity, and clipboard clearing after 20 seconds
@@ -36,6 +37,8 @@ The vault is stored at `.lockbox/vault.json` in your home folder. Use `--vault F
 python -m lockbox init                          create a vault
 python -m lockbox add GitHub -u me --generate   store a generated password
 python -m lockbox get GitHub                    copy it to the clipboard
+python -m lockbox code GitHub --set             store a two-factor key and show the code
+python -m lockbox code GitHub                    show the current two-factor code
 python -m lockbox list                          list entries
 python -m lockbox audit                         find weak, reused and old passwords
 python -m lockbox check --breach                rate a password and look it up in breaches
@@ -69,6 +72,10 @@ master password + random salt
 
 The breach check uses the [Have I Been Pwned](https://haveibeenpwned.com/API/v3#PwnedPasswords) range API. It sends the first 5 characters of the password's SHA-1 hash, receives every matching suffix, and compares them locally.
 
+Two-factor codes follow [RFC 6238](https://www.rfc-editor.org/rfc/rfc6238) and are implemented in `lockbox/totp.py` with the standard library. The program computes an HMAC of the current 30-second step with the key shared by the website, then shortens it to 6 digits. Nothing is sent anywhere. Keys can be pasted as Base32 text or as an `otpauth://` address.
+
+Vaults from version 1.0 open normally and are upgraded the next time they are saved. Version 1.0 cannot open them after that.
+
 ## Threat model
 
 **Protected against**
@@ -83,6 +90,7 @@ The breach check uses the [Have I Been Pwned](https://haveibeenpwned.com/API/v3#
 - Secrets left in memory. Python cannot reliably erase strings, so they can remain after locking.
 - Clipboard history, such as Win+V on Windows, which can keep a copy after the clipboard is cleared.
 - Someone replacing the file with an older copy of the same vault.
+- Loss of both factors at once. Keeping two-factor keys beside passwords is convenient, but anyone who opens the vault gets both. For your most important accounts, keep the codes on a separate device.
 - A weak or forgotten master password. There is no recovery.
 - Old copies of the file after the master password changes. They still open with the old one.
 
@@ -94,7 +102,7 @@ The file also reveals its approximate size, and so roughly how much is stored. T
 python -m unittest discover -s tests -v
 ```
 
-The tests cover encryption round trips, modification of each part of the file, hostile files, failed writes, conflicting writers, nonce freshness, the audit, the breach check and the command line. GitHub Actions is set up to run them on Windows and Linux.
+The tests cover encryption round trips, modification of each part of the file, hostile files, failed writes, conflicting writers, nonce freshness, upgrades from version 1.0, two-factor codes against the official RFC 6238 test values, the audit, the breach check and the command line. GitHub Actions is set up to run them on Windows and Linux.
 
 ## Code
 
@@ -102,5 +110,6 @@ The tests cover encryption round trips, modification of each part of the file, h
 | --- | --- |
 | `lockbox/vault.py` | Key derivation, encryption and storage |
 | `lockbox/passwords.py` | Generator, strength estimate, breach check and audit |
+| `lockbox/totp.py` | Two-factor codes |
 | `lockbox/gui.py` | Desktop app |
 | `lockbox/cli.py` | Command line tool |

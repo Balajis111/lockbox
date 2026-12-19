@@ -26,7 +26,8 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 FORMAT = "lockbox"
-VERSION = 1
+VERSION = 2  # 2 added two-factor keys
+READABLE_VERSIONS = (1, 2)
 KEY_BYTES = 32
 SALT_BYTES = 16
 NONCE_BYTES = 12
@@ -67,6 +68,7 @@ class Entry:
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     created: float = field(default_factory=time.time)
     password_changed: float = field(default_factory=time.time)
+    totp: str = field(default="", repr=False)  # Base32 key or otpauth:// address
 
 
 def default_path() -> Path:
@@ -105,7 +107,7 @@ def _parse(raw: bytes) -> tuple[dict, bytes, bytes]:
     try:
         document = json.loads(raw)
         header = document["header"]
-        if header["format"] != FORMAT or header["version"] != VERSION:
+        if header["format"] != FORMAT or header["version"] not in READABLE_VERSIONS:
             raise ValueError("unsupported format or version")
         kdf = header["kdf"]
         if kdf["name"] != "argon2id":
@@ -163,6 +165,9 @@ class Vault:
 
     def save(self) -> None:
         self._check_for_conflict()
+        # Saving upgrades older vaults, so a program that does not know about the
+        # newer fields refuses the file instead of failing on it or dropping them.
+        self._header = {**self._header, "version": VERSION}
         nonce = os.urandom(NONCE_BYTES)
         plaintext = json.dumps([asdict(entry) for entry in self.entries]).encode()
         ciphertext = AESGCM(self._key).encrypt(nonce, plaintext, _associated_data(self._header))

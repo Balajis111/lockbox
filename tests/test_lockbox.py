@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from lockbox import cli, passwords, vault as vault_module
+from lockbox import cli, passwords, totp, vault as vault_module
 from lockbox.vault import (
     Entry,
     UnlockError,
@@ -83,6 +83,33 @@ class StorageTests(VaultCase):
         self.assertEqual([e.title for e in Vault.open(self.path, MASTER).entries], ["From elsewhere"])
 
 
+    def test_version_1_vault_opens_and_is_upgraded_on_save(self):
+        # Rebuild a file exactly as version 1 wrote it: no totp field.
+        old_fields = vault_module.asdict
+
+        def without_totp(entry):
+            return {k: v for k, v in old_fields(entry).items() if k != "totp"}
+
+        self.path.unlink()
+        with mock.patch.object(vault_module, "VERSION", 1), \
+                mock.patch.object(vault_module, "asdict", without_totp):
+            Vault.create(self.path, MASTER).add(Entry("Old", password="secret"))
+        self.assertEqual(self.document()["header"]["version"], 1)
+
+        opened = Vault.open(self.path, MASTER)
+        self.assertEqual((opened.entries[0].password, opened.entries[0].totp), ("secret", ""))
+        opened.update(opened.entries[0].id, totp="JBSWY3DPEHPK3PXP")
+        self.assertEqual(self.document()["header"]["version"], 2)
+        self.assertEqual(Vault.open(self.path, MASTER).entries[0].totp, "JBSWY3DPEHPK3PXP")
+
+    def test_unknown_version_is_refused(self):
+        document = self.document()
+        document["header"]["version"] = 3
+        self.path.write_text(json.dumps(document))
+        with self.assertRaises(VaultFormatError):
+            Vault.open(self.path, MASTER)
+
+
 class AttackTests(VaultCase):
     def test_wrong_master(self):
         with self.assertRaises(UnlockError):
@@ -102,6 +129,7 @@ class AttackTests(VaultCase):
             "nonce": lambda d: flip(d, "nonce"),
             "salt": lambda d: flip(d["header"]["kdf"], "salt"),
             "kdf cost": lambda d: d["header"]["kdf"].update(time=2),
+            "version": lambda d: d["header"].update(version=1),
             "added header field": lambda d: d["header"].update(extra=1),
         }
         for name, change in cases.items():
@@ -143,7 +171,8 @@ class AttackTests(VaultCase):
             Vault.open(self.path, MASTER)
 
     def test_secrets_stay_out_of_repr(self):
-        text = repr(Entry("A", password="hunter2", notes="my-pin"))
+        text = repr(Entry("A", password="hunter2", notes="my-pin", totp="MYKEY"))
+        self.assertNotIn("MYKEY", text)
         self.assertNotIn("hunter2", text)
         self.assertNotIn("my-pin", text)
 
@@ -198,6 +227,46 @@ class PasswordTests(unittest.TestCase):
         )
 
 
+class TotpTests(unittest.TestCase):
+    def test_rfc_6238_vectors(self):
+        # The official test values from RFC 6238, appendix B.
+        seed = b"1234567890" * 7
+        expected = {
+            59: ("94287082", "46119246", "90693936"),
+            1111111109: ("07081804", "68084774", "25091201"),
+            1111111111: ("14050471", "67062674", "99943326"),
+            1234567890: ("89005924", "91819424", "93441116"),
+            2000000000: ("69279037", "90698825", "38618901"),
+            20000000000: ("65353130", "77737706", "47863826"),
+        }
+        for at, codes in expected.items():
+            for (algorithm, size), code in zip((("SHA1", 20), ("SHA256", 32), ("SHA512", 64)), codes):
+                with self.subTest(at=at, algorithm=algorithm):
+                    self.assertEqual(totp.Totp(seed[:size], 8, 30, algorithm).code(at), code)
+
+    def test_key_formats(self):
+        key = totp.parse("JBSWY3DPEHPK3PXP")
+        self.assertEqual(key.key, b"Hello!\xde\xad\xbe\xef")
+        self.assertEqual(totp.parse(" jbsw y3dp-ehpk 3pxp "), key)
+        self.assertEqual(totp.parse("otpauth://totp/Site:me?secret=JBSWY3DPEHPK3PXP&issuer=Site"), key)
+        custom = totp.parse("otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&digits=8&period=60&algorithm=sha256")
+        self.assertEqual((custom.digits, custom.period, custom.algorithm), (8, 60, "SHA256"))
+
+    def test_bad_keys_are_rejected(self):
+        good = "secret=JBSWY3DPEHPK3PXP"
+        for text in ("", "not base32!", "A", "ключ", "otpauth://totp/x", f"otpauth://hotp/x?{good}",
+                     f"otpauth://totp/x?{good}&period=0", f"otpauth://totp/x?{good}&digits=99",
+                     f"otpauth://totp/x?{good}&digits=six", f"otpauth://totp/x?{good}&algorithm=MD5"):
+            with self.subTest(text), self.assertRaises(ValueError):
+                totp.parse(text)
+
+    def test_seconds_left(self):
+        key = totp.parse("JBSWY3DPEHPK3PXP")
+        self.assertEqual([key.seconds_left(t) for t in (0, 29.9, 30)], [30, 1, 30])
+        self.assertEqual(key.code(0), key.code(29.9))
+        self.assertNotEqual(key.code(29.9), key.code(30))
+
+
 class CliTests(VaultCase):
     def run_cli(self, *args, typed=(MASTER,)):
         with mock.patch("getpass.getpass", side_effect=list(typed)), mock.patch("builtins.print") as out:
@@ -215,6 +284,16 @@ class CliTests(VaultCase):
         code, output = self.run_cli("list", typed=("wrong",))
         self.assertEqual(code, 1)
         self.assertIn("Wrong master password", output)
+
+    def test_two_factor_code(self):
+        self.vault.add(Entry("Mail", password="x"))
+        self.assertEqual(self.run_cli("code", "Mail")[0], 1)
+        self.assertEqual(self.run_cli("code", "Mail", "--set", typed=(MASTER, "bad!"))[0], 1)
+        self.assertEqual(Vault.open(self.path, MASTER).entries[0].totp, "")
+        with mock.patch("time.time", return_value=59):
+            code, output = self.run_cli("code", "Mail", "--set",
+                                        typed=(MASTER, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"))
+        self.assertEqual((code, output[:6]), (0, "287082"))
 
     def test_weak_master_is_refused(self):
         self.path.unlink()

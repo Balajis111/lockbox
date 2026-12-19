@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from tkinter import messagebox, ttk
 
-from . import passwords
+from . import passwords, totp
 from .vault import Entry, Vault, VaultError
 
 AUTO_LOCK_SECONDS = 5 * 60
@@ -160,6 +160,8 @@ class VaultScreen(ttk.Frame):
         super().__init__(app.root, padding=px(18))
         self.app, self.vault = app, vault
         self.revealed = False
+        self.code_label: ttk.Label | None = None
+        self.code_source: totp.Totp | None = None
 
         top = ttk.Frame(self)
         top.pack(fill="x", pady=(0, 14))
@@ -192,6 +194,7 @@ class VaultScreen(ttk.Frame):
         self.table.pack(side="left", fill="both", expand=True)
         self.table.bind("<<TreeviewSelect>>", lambda _: self.show_details())
         self.refresh()
+        self._update_code()
 
     def refresh(self, select: str | None = None) -> None:
         selected = select or next(iter(self.table.selection()), None)
@@ -212,6 +215,7 @@ class VaultScreen(ttk.Frame):
     def show_details(self, reveal: bool = False) -> None:
         for child in self.details.winfo_children():
             child.destroy()
+        self.code_label = self.code_source = None
         self.revealed = reveal
         entry = self.selected()
         if entry is None:
@@ -225,6 +229,9 @@ class VaultScreen(ttk.Frame):
         bottom.pack(side="bottom", fill="x", pady=(12, 0))
         ttk.Button(bottom, text="Copy password", style="Accent.TButton",
                    command=self.copy_password).pack(fill="x")
+        if entry.totp:
+            ttk.Button(bottom, text="Copy two-factor code",
+                       command=self.copy_code).pack(fill="x", pady=(8, 0))
         row = ttk.Frame(bottom, style="Panel.TFrame")
         row.pack(fill="x", pady=(8, 0))
         buttons = (
@@ -238,9 +245,12 @@ class VaultScreen(ttk.Frame):
                 row=0, column=index, sticky="ew", padx=(0 if index == 0 else 8, 0))
 
         ttk.Label(self.details, text=entry.title, style="Heading.TLabel", wraplength=px(300)).pack(anchor="w")
+        if entry.totp:
+            self.code_source = totp.parse(entry.totp)
         rows = [
             ("Username", entry.username),
             ("Password", entry.password if reveal else "•" * 12),
+            ("Two-factor code", self._code_text()),
             ("Strength", passwords.strength(entry.password).label),
             ("Website", entry.url),
             ("Password changed", f"{datetime.fromtimestamp(entry.password_changed):%d %b %Y}"),
@@ -249,7 +259,30 @@ class VaultScreen(ttk.Frame):
         for name, value in rows:
             if value:
                 ttk.Label(self.details, text=name, style="PanelMuted.TLabel").pack(anchor="w", pady=(12, 0))
-                ttk.Label(self.details, text=value, style="Panel.TLabel", wraplength=px(300)).pack(anchor="w")
+                label = ttk.Label(self.details, text=value, style="Panel.TLabel", wraplength=px(300))
+                label.pack(anchor="w")
+                if name == "Two-factor code":
+                    self.code_label = label
+
+    def _code_text(self) -> str:
+        if self.code_source is None:
+            return ""
+        code = self.code_source.code()
+        half = len(code) // 2
+        return f"{code[:half]} {code[half:]}   ({self.code_source.seconds_left()} s left)"
+
+    def _update_code(self) -> None:
+        if not self.winfo_exists():
+            return
+        if self.code_label:
+            self.code_label["text"] = self._code_text()
+        # Scheduled on the root window: a timer on a destroyed widget is an error.
+        self.app.root.after(500, self._update_code)
+
+    def copy_code(self) -> None:
+        if self.code_source:
+            self.app.copy_secret(self.code_source.code())
+            self.status["text"] = "Two-factor code copied."
 
     def copy_password(self) -> None:
         entry = self.selected()
@@ -295,14 +328,15 @@ class EntryDialog(Dialog):
         self.resizable(False, False)
         self.values = {}
         labels = {"title": "Title", "username": "Username", "password": "Password",
-                  "url": "Website", "notes": "Notes"}
+                  "totp": "Two-factor key (optional)", "url": "Website", "notes": "Notes"}
         for name, label in labels.items():
             ttk.Label(self.body, text=label).pack(anchor="w")
             value = self.values[name] = tk.StringVar(value=getattr(entry, name) if entry else "")
             if name == "password":
                 self._build_password_field(value)
                 continue
-            field = ttk.Entry(self.body, textvariable=value, width=52)
+            field = ttk.Entry(self.body, textvariable=value, width=52,
+                              show="•" if name == "totp" else "")
             field.pack(fill="x", pady=(4, 10))
             if name == "title":
                 field.focus_set()
@@ -365,7 +399,7 @@ class EntryDialog(Dialog):
             if not self.winfo_exists():
                 return
             if not answer:
-                self.after(100, poll)
+                self.screen.app.root.after(100, poll)
                 return
             unchanged = password == self.values["password"].get()
             self.breach.configure(text=answer[0] if unchanged else BREACH_BUTTON, state="normal")
@@ -379,12 +413,15 @@ class EntryDialog(Dialog):
         if not values["title"] or not values["password"]:
             self.error["text"] = "Enter a title and a password."
             return
+        values["totp"] = values["totp"].strip()
         try:
+            if values["totp"]:
+                totp.parse(values["totp"])
             if self.entry:
                 saved = self.screen.vault.update(self.entry.id, **values)
             else:
                 saved = self.screen.vault.add(Entry(**values))
-        except (VaultError, OSError) as error:
+        except (VaultError, ValueError, OSError) as error:
             self.error["text"] = str(error)
             return
         self.destroy()
@@ -413,8 +450,8 @@ class App:
         self.path = Path(path)
         self.root = create_root()
         self.root.title("Lockbox")
-        self.root.geometry(f"{px(940)}x{px(600)}")
-        self.root.minsize(px(820), px(560))
+        self.root.geometry(f"{px(940)}x{px(680)}")
+        self.root.minsize(px(820), px(640))
         self.root.configure(bg=BG)
         apply_theme(self.root)
         self.screen: ttk.Frame | None = None
