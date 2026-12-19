@@ -25,6 +25,8 @@ from argon2.low_level import Type, hash_secret_raw
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from .filelock import exclusive_lock
+
 FORMAT = "lockbox"
 VERSION = 2  # 2 added two-factor keys
 READABLE_VERSIONS = (1, 2)
@@ -32,6 +34,7 @@ KEY_BYTES = 32
 SALT_BYTES = 16
 NONCE_BYTES = 12
 MIN_MASTER_LENGTH = 12
+LOCK_TIMEOUT_SECONDS = 5
 
 # RFC 9106's second recommended option (3 passes, 4 lanes) with 256 MiB instead of
 # 64 MiB, so every guess costs an attacker four times the memory.
@@ -164,7 +167,18 @@ class Vault:
         return vault
 
     def save(self) -> None:
-        self._check_for_conflict()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.path.with_name(self.path.name + ".lock")
+        # The lock covers both the conflict check and the write. Without it another
+        # program could save between the two, and its change would be lost.
+        try:
+            with exclusive_lock(lock_path, LOCK_TIMEOUT_SECONDS):
+                self._check_for_conflict()
+                self._encrypt_and_write()
+        except TimeoutError:
+            raise VaultError("Another program is using the vault. Try again in a moment.") from None
+
+    def _encrypt_and_write(self) -> None:
         # Saving upgrades older vaults, so a program that does not know about the
         # newer fields refuses the file instead of failing on it or dropping them.
         self._header = {**self._header, "version": VERSION}
@@ -247,7 +261,6 @@ class Vault:
 
     def _write_atomically(self, raw: bytes) -> None:
         """Write a temporary file, then swap it in, so a crash cannot leave half a vault."""
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         # mkstemp creates the file readable by the owner only (on POSIX).
         handle, temporary = tempfile.mkstemp(dir=self.path.parent, prefix=".lockbox-")
         try:

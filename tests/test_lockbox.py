@@ -1,12 +1,17 @@
 import base64
 import json
 import os
+import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from lockbox import cli, passwords, totp, vault as vault_module
+from lockbox.filelock import exclusive_lock
 from lockbox.vault import (
     Entry,
     UnlockError,
@@ -73,7 +78,7 @@ class StorageTests(VaultCase):
                 self.vault.add(Entry("Lost"))
         self.assertEqual(self.path.read_bytes(), before)
         self.assertEqual([e.title for e in self.vault.entries], ["Kept"])
-        self.assertEqual(os.listdir(self.path.parent), ["vault.json"])
+        self.assertEqual([n for n in os.listdir(self.path.parent) if n.startswith(".lockbox-")], [])
 
     def test_second_writer_does_not_silently_win(self):
         other = Vault.open(self.path, MASTER)
@@ -82,6 +87,58 @@ class StorageTests(VaultCase):
             self.vault.add(Entry("Mine"))
         self.assertEqual([e.title for e in Vault.open(self.path, MASTER).entries], ["From elsewhere"])
 
+
+    def test_simultaneous_saves_never_lose_a_change(self):
+        # Slow down writing, so both saves are past the conflict check together
+        # unless something makes them take turns.
+        write = Vault._write_atomically
+
+        def slow_write(vault, raw):
+            time.sleep(0.3)
+            write(vault, raw)
+
+        vaults = {name: Vault.open(self.path, MASTER) for name in ("first", "second")}
+        saved, refused = [], []
+
+        def add(name):
+            try:
+                vaults[name].add(Entry(name))
+                saved.append(name)
+            except VaultConflictError:
+                refused.append(name)
+
+        with mock.patch.object(Vault, "_write_atomically", slow_write):
+            threads = [threading.Thread(target=add, args=(name,)) for name in vaults]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual((len(saved), len(refused)), (1, 1))
+        self.assertEqual([e.title for e in Vault.open(self.path, MASTER).entries], saved)
+
+    def test_save_gives_up_when_the_lock_stays_held(self):
+        before = self.path.read_bytes()
+        lock = self.path.with_name("vault.json.lock")
+        with mock.patch.object(vault_module, "LOCK_TIMEOUT_SECONDS", 0.2), exclusive_lock(lock, 0):
+            with self.assertRaisesRegex(VaultError, "Another program"):
+                self.vault.add(Entry("A"))
+        self.assertEqual(self.path.read_bytes(), before)
+        self.vault.add(Entry("A"))  # works again once released
+
+    def test_lock_is_released_when_its_owner_crashes(self):
+        lock = self.path.with_name("vault.json.lock")
+        script = (
+            "import os, sys; from pathlib import Path; from lockbox.filelock import exclusive_lock\n"
+            "with exclusive_lock(Path(sys.argv[1]), 0): print('held', flush=True); sys.stdin.read()"
+        )
+        root = Path(vault_module.__file__).parents[1]
+        with subprocess.Popen([sys.executable, "-c", script, str(lock)], cwd=root,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as owner:
+            self.assertEqual(owner.stdout.readline().strip(), b"held")
+            with self.assertRaises(TimeoutError), exclusive_lock(lock, 0):
+                pass
+            owner.kill()
+        self.vault.add(Entry("A"))
 
     def test_version_1_vault_opens_and_is_upgraded_on_save(self):
         # Rebuild a file exactly as version 1 wrote it: no totp field.

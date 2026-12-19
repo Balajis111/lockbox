@@ -6,4 +6,5 @@ dist/
 # Never commit a vault, even an encrypted one
 vault.json
 *.vault
+*.lock
 .lockbox-*

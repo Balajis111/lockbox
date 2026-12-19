@@ -67,7 +67,7 @@ master password + random salt
 | Limits on settings read from the file | A malicious file cannot demand huge amounts of memory. |
 | One error for wrong password and modified file | AES-GCM cannot tell them apart, so the app does not pretend to. |
 | Write to a temporary file, then swap | A crash during a save does not leave a damaged vault. |
-| File hash compared before each save | Two open copies do not normally overwrite each other's changes. |
+| File hash compared before each save, under a file lock | Two open copies cannot silently overwrite each other's changes, even when they save at the same moment. |
 | `secrets` for generation | It uses the operating system's secure random source. |
 
 The breach check uses the [Have I Been Pwned](https://haveibeenpwned.com/API/v3#PwnedPasswords) range API. It sends the first 5 characters of the password's SHA-1 hash, receives every matching suffix, and compares them locally.
@@ -91,6 +91,7 @@ Vaults from version 1.0 open normally and are upgraded the next time they are sa
 - Clipboard history, such as Win+V on Windows, which can keep a copy after the clipboard is cleared.
 - Someone replacing the file with an older copy of the same vault.
 - Loss of both factors at once. Keeping two-factor keys beside passwords is convenient, but anyone who opens the vault gets both. For your most important accounts, keep the codes on a separate device.
+- Programs that ignore the lock, such as a sync tool replacing the file. A change made before a save is detected, but one made at the same instant may not be.
 - A weak or forgotten master password. There is no recovery.
 - Old copies of the file after the master password changes. They still open with the old one.
 
@@ -102,13 +103,16 @@ The file also reveals its approximate size, and so roughly how much is stored. T
 python -m unittest discover -s tests -v
 ```
 
-The tests cover encryption round trips, modification of each part of the file, hostile files, failed writes, conflicting writers, nonce freshness, upgrades from version 1.0, two-factor codes against the official RFC 6238 test values, the audit, the breach check and the command line. GitHub Actions is set up to run them on Windows and Linux.
+The tests cover encryption round trips, modification of each part of the file, hostile files, failed writes, conflicting and simultaneous writers, nonce freshness, upgrades from version 1.0, two-factor codes against the official RFC 6238 test values, the audit, the breach check and the command line. GitHub Actions runs them on Windows and Linux.
+
+A second workflow scans the code with CodeQL and checks the dependencies for known vulnerabilities with pip-audit, on every push and once a week. Dependabot proposes dependency updates.
 
 ## Code
 
 | File | Contents |
 | --- | --- |
 | `lockbox/vault.py` | Key derivation, encryption and storage |
+| `lockbox/filelock.py` | Lock that makes programs take turns saving |
 | `lockbox/passwords.py` | Generator, strength estimate, breach check and audit |
 | `lockbox/totp.py` | Two-factor codes |
 | `lockbox/gui.py` | Desktop app |
